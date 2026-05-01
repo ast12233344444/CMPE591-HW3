@@ -2,6 +2,8 @@ import torch
 import torchvision.transforms as transforms
 import numpy as np
 import matplotlib.pyplot as plt
+from torch import optim
+from tqdm import tqdm
 
 import environment
 
@@ -189,36 +191,232 @@ class Hw5Env(environment.BaseEnv):
 def bezier(p, steps=100):
     t = np.linspace(0, 1, steps).reshape(-1, 1)
     curve = np.power(1-t, 3)*p[0] + 3*np.power(1-t, 2)*t*p[1] + 3*(1-t)*np.power(t, 2)*p[2] + np.power(t, 3)*p[3]
-    return curve
+    return curve, t
+
+def train_model(model, optimizer, X_tensor, Y_tensor, epochs, batch_size):
+    num_trajectories = X_tensor.shape[0]
+    model.train()
+    train_losses = []
+    for epoch in range(epochs):
+        permutation = torch.randperm(num_trajectories)
+        epoch_loss = 0.0
+
+        for i in range(0, num_trajectories, batch_size):
+            indices = permutation[i: i + batch_size]
+            batch_X = X_tensor[indices]
+            batch_Y = Y_tensor[indices]
+
+            perm = torch.randperm(seq_len)
+            num_context = np.random.randint(1, seq_len // 2)
+            context_idxs = perm[:num_context]
+            ooc_idxs = perm[num_context:]
+
+            obs_X = batch_X[:, context_idxs, :]
+            obs_Y = batch_Y[:, context_idxs, :]
+            observation = torch.cat([obs_X, obs_Y], dim=-1)  # Shape: (Batch, num_context, 6)
+
+            target = batch_X[:, ooc_idxs, :]
+            target_truth = batch_Y[:, ooc_idxs, :]
+
+            optimizer.zero_grad()
+            loss = model.nll_loss(observation, target, target_truth)
+            loss.backward()
+            optimizer.step()
+
+            epoch_loss += loss.item()
+
+        # Calculate average loss for the epoch and store it
+        avg_loss = epoch_loss / (num_trajectories / batch_size)
+        train_losses.append(avg_loss)
+
+        if (epoch + 1) % 100 == 0:
+            print(f"Epoch [{epoch + 1}/{epochs}] | NLL Loss: {avg_loss:.4f}")
+
+    return model, train_losses
 
 
 if __name__ == "__main__":
-    env = Hw5Env(render_mode="gui")
+    env = Hw5Env(render_mode='offscreen')
     states_arr = []
-    for i in range(100):
+    time_arr = []
+    cond_arr = []
+    n_trials = 200
+
+    for i in tqdm(range(n_trials)):
         env.reset()
         p_1 = np.array([0.5, 0.3, 1.04])
         p_2 = np.array([0.5, 0.15, np.random.uniform(1.04, 1.4)])
         p_3 = np.array([0.5, -0.15, np.random.uniform(1.04, 1.4)])
         p_4 = np.array([0.5, -0.3, 1.04])
         points = np.stack([p_1, p_2, p_3, p_4], axis=0)
-        curve = bezier(points)
-
+        curve, times = bezier(points)
         env._set_ee_in_cartesian(curve[0], rotation=[-90, 0, 180], n_splits=100, max_iters=100, threshold=0.05)
         states = []
         for p in curve:
             env._set_ee_pose(p, rotation=[-90, 0, 180], max_iters=10)
             states.append(env.high_level_state())
         states = np.stack(states)
+        time_arr.append(times)
+        cond_arr.append(states[:, -1])
         states_arr.append(states)
         print(f"Collected {i+1} trajectories.", end="\r")
 
-    fig, ax = plt.subplots(1, 2)
+    cond_arr = np.array(cond_arr)
+    time_arr = np.array(time_arr)
+
+    seq_len = 100
+    d_x = 2
+    d_y = 4
+
+    X_data = np.zeros((n_trials, seq_len, d_x))
+    Y_data = np.zeros((n_trials, seq_len, d_y))
+
+    for i, states in enumerate(states_arr):
+        t = time_arr[i]
+        h = states[:, 4].reshape(seq_len, 1)
+
+        X_data[i] = np.concatenate([t, h], axis=1)
+        Y_data[i] = states[:, :4]
+
+    X_tensor = torch.tensor(X_data, dtype=torch.float32)
+    Y_tensor = torch.tensor(Y_data, dtype=torch.float32)
+
+    model = CNP(in_shape=(d_x, d_y), hidden_size=128, num_hidden_layers=3)
+    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+
+    epochs = 150
+    batch_size = 10
+
+    model, train_losses = train_model(model, optimizer, X_tensor, Y_tensor, epochs, batch_size)
+
+    # ---------------------------------------------------------
+    # STEP 3: TESTING & EVALUATION (100 New Random Tests)
+    # ---------------------------------------------------------
+    print("\nStarting evaluation on 100 new tests...")
+    model.eval()
+
+    n_tests = 100  # Set to 100 to meet homework requirements
+
+    # Track overall MSEs
+    ee_mses, obj_mses = [], []
+
+    # Track individual axis MSEs
+    e_y_mses, e_z_mses, o_y_mses, o_z_mses = [], [], [], []
+
+    for _ in tqdm(range(n_tests)):
+        # 1. Generate a new random trajectory for testing
+        env.reset()
+        p_1 = np.array([0.5, 0.3, 1.04])
+        p_2 = np.array([0.5, 0.15, np.random.uniform(1.04, 1.4)])
+        p_3 = np.array([0.5, -0.15, np.random.uniform(1.04, 1.4)])
+        p_4 = np.array([0.5, -0.3, 1.04])
+        points = np.stack([p_1, p_2, p_3, p_4], axis=0)
+        curve, times = bezier(points)
+
+        env._set_ee_in_cartesian(curve[0], rotation=[-90, 0, 180], n_splits=100, max_iters=100, threshold=0.05)
+        states = []
+        for p in curve:
+            env._set_ee_pose(p, rotation=[-90, 0, 180], max_iters=10)
+            states.append(env.high_level_state())
+
+        states = np.stack(states)
+
+        # 2. Format the single trajectory into tensors
+        t = times
+        h = states[:, 4].reshape(seq_len, 1)
+
+        test_X = torch.tensor(np.concatenate([t, h], axis=1), dtype=torch.float32).unsqueeze(0)
+        test_Y = torch.tensor(states[:, :4], dtype=torch.float32).unsqueeze(0)
+
+        # 3. Randomly sample context (observations) and target queries
+        n_context = np.random.randint(1, seq_len // 2)
+        n_target = np.random.randint(1, seq_len)
+
+        context_idxs = torch.randperm(seq_len)[:n_context]
+        target_idxs = torch.randperm(seq_len)[:n_target]
+
+        obs_X = test_X[:, context_idxs, :]
+        obs_Y = test_Y[:, context_idxs, :]
+        observation = torch.cat([obs_X, obs_Y], dim=-1)
+
+        target = test_X[:, target_idxs, :]
+        target_truth = test_Y[:, target_idxs, :]
+
+        # 4. Predict using the trained CNP
+        with torch.no_grad():
+            pred_mean, pred_std = model(observation, target)
+
+        # 5. Calculate MSE for this test
+        sq_error = (pred_mean - target_truth) ** 2
+
+        # Overall End-Effector and Object MSEs
+        ee_mse = sq_error[0, :, :2].mean().item()
+        obj_mse = sq_error[0, :, 2:4].mean().item()
+
+        # Individual axis MSEs (Indices: 0=e_y, 1=e_z, 2=o_y, 3=o_z)
+        e_y_mse = sq_error[0, :, 0].mean().item()
+        e_z_mse = sq_error[0, :, 1].mean().item()
+        o_y_mse = sq_error[0, :, 2].mean().item()
+        o_z_mse = sq_error[0, :, 3].mean().item()
+
+        ee_mses.append(ee_mse)
+        obj_mses.append(obj_mse)
+        e_y_mses.append(e_y_mse)
+        e_z_mses.append(e_z_mse)
+        o_y_mses.append(o_y_mse)
+        o_z_mses.append(o_z_mse)
+
+    # ---------------------------------------------------------
+    # STEP 4: VISUALIZATION
+    # ---------------------------------------------------------
+
+    # 1. Plot the Training Loss Curve
+    fig_loss, ax_loss = plt.subplots(figsize=(8, 5))
+    ax_loss.plot(range(1, epochs + 1), train_losses, color='#2C3E50', linewidth=2)
+    ax_loss.set_title('Training Loss Curve')
+    ax_loss.set_xlabel('Epoch')
+    ax_loss.set_ylabel('Negative Log-Likelihood (NLL) Loss')
+    ax_loss.grid(axis='both', linestyle='--', alpha=0.7)
+    plt.tight_layout()
+    plt.savefig("training_loss.png")
+    plt.show()
+
+    # Calculate means and stds for overall errors
+    ee_mean, ee_std = np.mean(ee_mses), np.std(ee_mses)
+    obj_mean, obj_std = np.mean(obj_mses), np.std(obj_mses)
+
+    print(f"\nFinal Results over {n_tests} tests:")
+    print(f"End-Effector (All): {ee_mean:.4f} ± {ee_std:.4f}")
+    print(f"Object (All):       {obj_mean:.4f} ± {obj_std:.4f}")
+
+    # 2. Create the Bar Plot
+    labels = ['EE (All)', 'Obj (All)']
+    means = [ee_mean, obj_mean]
+    stds = [ee_std, obj_std]
+
+    # Assign distinct colors to the 6 bars
+    colors = ['#4C72B0', '#C44E52']
+
+    fig_bar, ax_bar = plt.subplots(figsize=(10, 6))
+
+    bars = ax_bar.bar(labels, means, yerr=stds, capsize=10, color=colors, alpha=0.8, edgecolor='black')
+
+    ax_bar.set_ylabel('Mean Squared Error (MSE)')
+    ax_bar.set_title('CNP Prediction Error by Axis')
+    ax_bar.grid(axis='y', linestyle='--', alpha=0.7)
+
+    plt.tight_layout()
+    plt.savefig("error_plot.png")
+    plt.show()
+
+    # 3. Existing Trajectory Plot
+    fig_traj, ax_traj = plt.subplots(1, 2, figsize=(10, 5))
     for states in states_arr:
-        ax[0].plot(states[:, 0], states[:, 1], alpha=0.2, color="b")
-        ax[0].set_xlabel("e_y")
-        ax[0].set_ylabel("e_z")
-        ax[1].plot(states[:, 2], states[:, 3], alpha=0.2, color="r")
-        ax[1].set_xlabel("o_y")
-        ax[1].set_ylabel("o_z")
+        ax_traj[0].plot(states[:, 0], states[:, 1], alpha=0.2, color="b")
+        ax_traj[0].set_xlabel("e_y")
+        ax_traj[0].set_ylabel("e_z")
+        ax_traj[1].plot(states[:, 2], states[:, 3], alpha=0.2, color="r")
+        ax_traj[1].set_xlabel("o_y")
+        ax_traj[1].set_ylabel("o_z")
+    plt.tight_layout()
     plt.show()
